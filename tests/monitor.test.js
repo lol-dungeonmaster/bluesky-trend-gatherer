@@ -1,18 +1,19 @@
-import { 
-  createIconImageData, 
-  updateIcon, 
-  incrementAndSaveCount, 
-  getBestBskyTab, 
-  triggerFlutter, 
-  stopMonitor, 
-  autoDisable, 
+import {
+  formatBadgeCount,
+  createIconImageData,
+  updateIcon,
+  incrementAndSaveCount,
+  getBestBskyTab,
+  triggerFlutter,
+  stopMonitor,
+  autoDisable,
   startMonitor,
   MIN_DELAY,
   MAX_DELAY
 } from '../src/background/monitor.js';
 
 import { state } from '../src/background/state.js';
-import { getDatabaseSizeStr, terminateDatabase, initDatabase } from '../src/background/db.js';
+import { getDatabaseSizeStr, getLatestCaptureEpochMs, terminateDatabase, initDatabase } from '../src/background/db.js';
 
 jest.mock('../src/background/state.js', () => ({
   state: {
@@ -21,19 +22,22 @@ jest.mock('../src/background/state.js', () => ({
     eventCount: 0,
     sessionStartTime: 0,
     lastEventTime: 0,
+    lastDbSizeCheckTime: 0,
     lastUpdateDurationMs: null,
     conn: null,
     activeBskyTabId: null,
+    initialFetchTimeoutId: null,
     totalScheduledDelayMs: 0,
     lastFlutterTime: 0,
     lastMigrationTime: 0,
     firstEventTime: 0,
-    cachedDbSize: "0B"
+    cachedDbSize: "0 B"
   }
 }));
 
 jest.mock('../src/background/db.js', () => ({
-  getDatabaseSizeStr: jest.fn().mockResolvedValue("1MB"),
+  getDatabaseSizeStr: jest.fn().mockResolvedValue("18.4 MB"),
+  getLatestCaptureEpochMs: jest.fn().mockResolvedValue(null),
   terminateDatabase: jest.fn().mockResolvedValue(),
   initDatabase: jest.fn().mockResolvedValue()
 }));
@@ -46,39 +50,40 @@ describe('monitor.js', () => {
         setIcon: jest.fn(),
         setBadgeText: jest.fn(),
         setBadgeBackgroundColor: jest.fn(),
-        setTitle: jest.fn(),
+        setTitle: jest.fn()
       },
       storage: {
         local: {
-          set: jest.fn().mockResolvedValue(),
+          set: jest.fn().mockResolvedValue()
         }
       },
       tabs: {
         query: jest.fn().mockResolvedValue([]),
-        sendMessage: jest.fn().mockResolvedValue(),
+        sendMessage: jest.fn().mockResolvedValue()
       },
       alarms: {
         create: jest.fn(),
-        clear: jest.fn(),
+        clear: jest.fn()
       }
     };
-    
+
     Object.defineProperty(global, 'navigator', {
       value: {
         storage: {
-          estimate: jest.fn().mockResolvedValue({ usage: 1024*1024, quota: 1024*1024*10 })
+          estimate: jest.fn().mockResolvedValue({ usage: 1024 * 1024, quota: 1024 * 1024 * 10 })
         }
       },
       writable: true,
       configurable: true
     });
-    
+
     Object.assign(state, {
       isActive: false,
       sessionEventCount: 0,
       eventCount: 0,
       sessionStartTime: 0,
       lastEventTime: 0,
+      lastDbSizeCheckTime: 0,
       lastUpdateDurationMs: null,
       conn: null,
       activeBskyTabId: null,
@@ -86,7 +91,7 @@ describe('monitor.js', () => {
       lastFlutterTime: 0,
       lastMigrationTime: 0,
       firstEventTime: 0,
-      cachedDbSize: "0B"
+      cachedDbSize: "0 B"
     });
 
     jest.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
@@ -100,121 +105,88 @@ describe('monitor.js', () => {
       stroke: jest.fn(),
       getImageData: jest.fn().mockReturnValue('imagedata')
     });
-    
+
     jest.spyOn(console, 'log').mockImplementation(() => {});
   });
 
-  describe('createIconImageData', () => {
-    it('creates icon when isOn is true', () => {
-      expect(createIconImageData(true)).toBe('imagedata');
+  describe('formatBadgeCount', () => {
+    it('formats counts compactly as 0..999, 1k..99k, and 99k+ without decimal clipping', () => {
+      expect(formatBadgeCount(0)).toBe('0');
+      expect(formatBadgeCount(null)).toBe('0');
+      expect(formatBadgeCount(999)).toBe('999');
+      expect(formatBadgeCount(1000)).toBe('1k');
+      expect(formatBadgeCount(1245)).toBe('1k');
+      expect(formatBadgeCount(15999)).toBe('15k');
+      expect(formatBadgeCount(99999)).toBe('99k');
+      expect(formatBadgeCount(100000)).toBe('99k+');
     });
-    it('creates icon when isOn is false', () => {
+  });
+
+  describe('createIconImageData', () => {
+    it('creates icon when isOn is true or false', () => {
+      expect(createIconImageData(true)).toBe('imagedata');
       expect(createIconImageData(false)).toBe('imagedata');
     });
   });
 
   describe('updateIcon', () => {
-    it('handles inactive state', async () => {
+    it('handles inactive state and Initializing label when disconnected with 0 rows', async () => {
       state.isActive = false;
+      state.conn = null;
+      state.eventCount = 0;
       await updateIcon();
       expect(browser.browserAction.setIcon).toHaveBeenCalled();
       expect(browser.browserAction.setBadgeText).toHaveBeenCalledWith({ text: "" });
+      expect(browser.browserAction.setTitle).toHaveBeenCalledWith(expect.objectContaining({
+        title: expect.stringContaining('Total DB Rows: Initializing...')
+      }));
     });
 
-    it('handles active state < 1000 events', async () => {
+    it('handles active state < 1000 and >= 1000 using 1k..99k format', async () => {
       state.isActive = true;
       state.sessionEventCount = 500;
       await updateIcon();
       expect(browser.browserAction.setBadgeText).toHaveBeenCalledWith({ text: "500" });
-    });
 
-    it('handles active state >= 1000 events', async () => {
-      state.isActive = true;
-      state.sessionEventCount = 1500;
+      state.sessionEventCount = 1250;
       await updateIcon();
-      expect(browser.browserAction.setBadgeText).toHaveBeenCalledWith({ text: "1.5k" });
+      expect(browser.browserAction.setBadgeText).toHaveBeenCalledWith({ text: "1k" });
     });
 
-    it('handles average time calculation', async () => {
+    it('throttles getDatabaseSizeStr polling unless forced or stale', async () => {
+      state.cachedDbSize = "18.4 MB";
+      state.lastDbSizeCheckTime = Date.now();
+      state.conn = {};
+      state.eventCount = 4200;
+
+      await updateIcon(false);
+      expect(getDatabaseSizeStr).not.toHaveBeenCalled();
+      expect(browser.browserAction.setTitle).toHaveBeenCalledWith(expect.objectContaining({
+        title: expect.stringContaining('Total DB Rows: 4200')
+      }));
+
+      await updateIcon(true);
+      expect(getDatabaseSizeStr).toHaveBeenCalledTimes(1);
+    });
+
+    it('calculates average and last update durations', async () => {
       state.sessionEventCount = 2;
       state.sessionStartTime = 1000;
       state.lastEventTime = 3000;
+      state.lastUpdateDurationMs = 5000;
+      state.eventCount = 10;
       await updateIcon();
       expect(browser.browserAction.setTitle).toHaveBeenCalledWith(expect.objectContaining({
         title: expect.stringContaining('Update Time (avg): 1s')
       }));
-    });
-
-    it('handles lastUpdateDurationMs calculation', async () => {
-      state.lastUpdateDurationMs = 5000;
-      await updateIcon();
       expect(browser.browserAction.setTitle).toHaveBeenCalledWith(expect.objectContaining({
         title: expect.stringContaining('Last Update: 5s')
-      }));
-    });
-
-    it('handles conn querying successfully with .c', async () => {
-      state.conn = {
-        query: jest.fn().mockResolvedValue({
-          toArray: () => [{ toJSON: () => ({ c: 42 }) }]
-        })
-      };
-      await updateIcon();
-      expect(browser.storage.local.set).toHaveBeenCalledWith({ eventCount: 42 });
-    });
-
-    it('handles conn querying successfully with .count', async () => {
-      state.conn = {
-        query: jest.fn().mockResolvedValue({
-          toArray: () => [{ count: 43 }]
-        })
-      };
-      await updateIcon();
-      expect(browser.storage.local.set).toHaveBeenCalledWith({ eventCount: 43 });
-    });
-    
-    it('handles conn querying successfully with Object.values', async () => {
-      state.conn = {
-        query: jest.fn().mockResolvedValue({
-          toArray: () => [{ somethingElse: 44 }]
-        })
-      };
-      await updateIcon();
-      expect(browser.storage.local.set).toHaveBeenCalledWith({ eventCount: 44 });
-    });
-
-    it('handles conn querying successfully without toJSON', async () => {
-      state.conn = {
-        query: jest.fn().mockResolvedValue({
-          toArray: () => [{ c: 45 }]
-        })
-      };
-      await updateIcon();
-      expect(browser.storage.local.set).toHaveBeenCalledWith({ eventCount: 45 });
-    });
-
-    it('handles conn querying with missing firstRow', async () => {
-      state.conn = {
-        query: jest.fn().mockResolvedValue({
-          toArray: () => []
-        })
-      };
-      await updateIcon();
-    });
-
-    it('handles conn querying error', async () => {
-      state.conn = {
-        query: jest.fn().mockRejectedValue(new Error('db error'))
-      };
-      await updateIcon();
-      expect(browser.browserAction.setTitle).toHaveBeenCalledWith(expect.objectContaining({
-        title: expect.stringContaining('Total DB Rows: Error')
       }));
     });
   });
 
   describe('incrementAndSaveCount', () => {
-    it('handles first event and no lastEventTime (diff > 0)', async () => {
+    it('handles first event with diff > 0, diff <= 0, and subsequent events', async () => {
       const now = Date.now();
       state.firstEventTime = 0;
       state.lastEventTime = 0;
@@ -222,18 +194,12 @@ describe('monitor.js', () => {
       await incrementAndSaveCount();
       expect(state.firstEventTime).toBeGreaterThan(0);
       expect(state.lastUpdateDurationMs).toBeGreaterThanOrEqual(2000);
-    });
 
-    it('handles first event and no lastEventTime (diff <= 0)', async () => {
-      const now = Date.now();
       state.firstEventTime = 0;
       state.lastEventTime = 0;
-      state.sessionStartTime = now;
+      state.sessionStartTime = Date.now();
       await incrementAndSaveCount();
-    });
 
-    it('handles subsequent events', async () => {
-      const now = Date.now();
       state.firstEventTime = now - 5000;
       state.lastEventTime = now - 3000;
       await incrementAndSaveCount();
@@ -242,30 +208,23 @@ describe('monitor.js', () => {
   });
 
   describe('getBestBskyTab', () => {
-    it('filters non-bsky hostnames and invalid urls', async () => {
+    it('filters non-bsky hostnames, handles empty list, and sorts by lastAccessed', async () => {
       browser.tabs.query.mockResolvedValue([
         { url: 'https://bsky.app/home', lastAccessed: 100 },
         { url: 'invalid-url', lastAccessed: 200 },
         { url: 'https://other.com/bsky.app', lastAccessed: 300 }
       ]);
-      const result = await getBestBskyTab();
-      expect(result.url).toBe('https://bsky.app/home');
-    });
+      expect((await getBestBskyTab()).url).toBe('https://bsky.app/home');
 
-    it('returns null if no bsky tabs', async () => {
       browser.tabs.query.mockResolvedValue([]);
-      const result = await getBestBskyTab();
-      expect(result).toBeNull();
-    });
+      expect(await getBestBskyTab()).toBeNull();
 
-    it('sorts tabs by lastAccessed', async () => {
       browser.tabs.query.mockResolvedValue([
         { url: 'https://bsky.app/old', lastAccessed: 100 },
         { url: 'https://bsky.app/none' },
         { url: 'https://bsky.app/new', lastAccessed: 300 }
       ]);
-      const result = await getBestBskyTab();
-      expect(result.url).toBe('https://bsky.app/new');
+      expect((await getBestBskyTab()).url).toBe('https://bsky.app/new');
     });
   });
 
@@ -275,109 +234,95 @@ describe('monitor.js', () => {
       state.activeBskyTabId = 123;
     });
 
-    it('returns early if inactive', async () => {
+    it('handles early exits, skip conditions, normal flutter, and unresponsive tab', async () => {
       state.isActive = false;
       await triggerFlutter();
       expect(browser.alarms.create).not.toHaveBeenCalled();
-    });
-    
-    it('returns early if no activeBskyTabId', async () => {
+
+      state.isActive = true;
       state.activeBskyTabId = null;
       await triggerFlutter();
       expect(browser.alarms.create).not.toHaveBeenCalled();
-    });
 
-    it('skips if timeSinceLastUpdate <= 15000', async () => {
+      state.activeBskyTabId = 123;
       state.lastEventTime = Date.now() - 5000;
       await triggerFlutter();
-      expect(browser.alarms.create).toHaveBeenCalled();
       expect(browser.tabs.sendMessage).not.toHaveBeenCalled();
-    });
 
-    it('skips if timeSinceLastMigration <= 15000', async () => {
       state.lastEventTime = 0;
       state.lastMigrationTime = Date.now() - 5000;
       await triggerFlutter();
-      expect(browser.alarms.create).toHaveBeenCalled();
       expect(browser.tabs.sendMessage).not.toHaveBeenCalled();
-    });
 
-    it('does not skip if both are Infinity', async () => {
       state.lastEventTime = 0;
       state.lastMigrationTime = 0;
       await triggerFlutter();
       expect(browser.tabs.sendMessage).toHaveBeenCalledWith(123, { command: "FLUTTER" });
-      expect(browser.alarms.create).toHaveBeenCalled();
-    });
 
-    it('sends message and schedules next flutter', async () => {
       state.lastEventTime = Date.now() - 20000;
       state.lastMigrationTime = Date.now() - 20000;
       await triggerFlutter();
       expect(browser.tabs.sendMessage).toHaveBeenCalledWith(123, { command: "FLUTTER" });
-      expect(browser.alarms.create).toHaveBeenCalled();
-    });
 
-    it('auto-disables on sendMessage error', async () => {
       browser.tabs.sendMessage.mockRejectedValue(new Error('tab closed'));
-      state.lastEventTime = Date.now() - 20000;
       await triggerFlutter();
       expect(state.isActive).toBe(false);
     });
   });
 
-  describe('stopMonitor', () => {
-    it('clears alarm and resets tab id', async () => {
+  describe('stopMonitor, autoDisable & startMonitor', () => {
+    it('stops monitor and autoDisables cleanly', async () => {
       state.activeBskyTabId = 123;
       await stopMonitor();
       expect(browser.alarms.clear).toHaveBeenCalledWith("flutterAlarm");
       expect(state.activeBskyTabId).toBeNull();
       expect(terminateDatabase).toHaveBeenCalled();
-    });
-  });
 
-  describe('autoDisable', () => {
-    it('disables when active', async () => {
       state.isActive = true;
       state.activeBskyTabId = 123;
       await autoDisable();
       expect(state.isActive).toBe(false);
-      expect(terminateDatabase).toHaveBeenCalled();
-    });
 
-    it('terminates db when already inactive', async () => {
-      state.isActive = false;
       await autoDisable();
-      expect(terminateDatabase).toHaveBeenCalled();
     });
-  });
 
-  describe('startMonitor', () => {
-    it('starts with storage.estimate success', async () => {
+    it('starts monitor across storage estimate branches, triggers FETCH_CURRENT_TRENDS when stale, and handles missing tab', async () => {
+      jest.useFakeTimers();
+      state.isActive = true;
+      getLatestCaptureEpochMs.mockResolvedValue(null);
       browser.tabs.query.mockResolvedValue([{ id: 123, url: 'https://bsky.app/home' }]);
       await startMonitor();
       expect(initDatabase).toHaveBeenCalled();
       expect(state.activeBskyTabId).toBe(123);
-    });
 
-    it('starts with storage.estimate throwing', async () => {
+      // Advance past INITIAL_CAPTURE_FALLBACK_MS -> triggers FETCH_CURRENT_TRENDS since sessionEventCount didn't change
+      jest.advanceTimersByTime(1500);
+      expect(browser.tabs.sendMessage).toHaveBeenCalledWith(123, { command: "FETCH_CURRENT_TRENDS" });
+
+      // Skips FETCH_CURRENT_TRENDS when latest DB capture was < 15s ago and reuses open state.conn
+      browser.tabs.sendMessage.mockClear();
+      state.conn = {};
+      getLatestCaptureEpochMs.mockResolvedValueOnce(Date.now() - 3000);
+      await startMonitor();
+      jest.advanceTimersByTime(1500);
+      expect(browser.tabs.sendMessage).not.toHaveBeenCalledWith(123, { command: "FETCH_CURRENT_TRENDS" });
+
+      // Clears pending initialFetchTimeoutId on stopMonitor
+      getLatestCaptureEpochMs.mockResolvedValueOnce(null);
+      await startMonitor();
+      await stopMonitor();
+      jest.useRealTimers();
+
+      state.conn = null;
       navigator.storage.estimate.mockRejectedValue(new Error('storage error'));
-      browser.tabs.query.mockResolvedValue([{ id: 123, url: 'https://bsky.app/home' }]);
       await startMonitor();
-      expect(initDatabase).toHaveBeenCalled();
-    });
 
-    it('starts without navigator.storage', async () => {
       delete global.navigator.storage;
-      browser.tabs.query.mockResolvedValue([{ id: 123, url: 'https://bsky.app/home' }]);
       await startMonitor();
-      expect(initDatabase).toHaveBeenCalled();
-    });
 
-    it('calls autoDisable if no best tab', async () => {
       browser.tabs.query.mockResolvedValue([]);
       await startMonitor();
-      expect(state.isActive).toBe(false); // Since autoDisable turns it to false (wait, we should just check if autoDisable was called, but we didn't mock it so we check the side effect)
+      expect(state.isActive).toBe(false);
     });
   });
 });

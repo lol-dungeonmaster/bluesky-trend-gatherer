@@ -1,8 +1,17 @@
 import { state } from './state.js';
-import { getDatabaseSizeStr, terminateDatabase, initDatabase } from './db.js';
+import { getDatabaseSizeStr, getLatestCaptureEpochMs, terminateDatabase, initDatabase } from './db.js';
 
 export const MIN_DELAY = 75000;
 export const MAX_DELAY = 105000;
+export const INITIAL_CAPTURE_FALLBACK_MS = 1200;
+const DB_SIZE_POLL_INTERVAL_MS = 30000;
+
+export function formatBadgeCount(count) {
+  const n = Number(count) || 0;
+  if (n < 1000) return n.toString();
+  if (n < 100000) return `${Math.floor(n / 1000)}k`;
+  return '99k+';
+}
 
 export function createIconImageData(isOn) {
   const canvas = document.createElement("canvas");
@@ -42,17 +51,13 @@ export function createIconImageData(isOn) {
   return ctx.getImageData(0, 0, 32, 32);
 }
 
-export async function updateIcon() {
+export async function updateIcon(forceSizeRefresh = false) {
   if (state.isActive) {
     browser.browserAction.setIcon({
       imageData: createIconImageData(true)
     });
-    let badgeText = state.sessionEventCount.toString();
-    if (state.sessionEventCount >= 1000) {
-      badgeText = (state.sessionEventCount / 1000).toFixed(1).replace('.0', '') + 'k';
-    }
     browser.browserAction.setBadgeText({
-      text: badgeText
+      text: formatBadgeCount(state.sessionEventCount)
     });
     browser.browserAction.setBadgeBackgroundColor({
       color: "#28a745"
@@ -65,37 +70,32 @@ export async function updateIcon() {
       text: ""
     });
   }
-  state.cachedDbSize = await getDatabaseSizeStr();
+
+  const now = Date.now();
+  if (
+    forceSizeRefresh ||
+    !state.cachedDbSize ||
+    state.cachedDbSize === "0 B" ||
+    state.cachedDbSize === "0B" ||
+    now - (state.lastDbSizeCheckTime || 0) >= DB_SIZE_POLL_INTERVAL_MS
+  ) {
+    state.cachedDbSize = await getDatabaseSizeStr();
+    state.lastDbSizeCheckTime = now;
+  }
+
   let avgStr = "∞";
   if (state.sessionEventCount >= 1 && state.sessionStartTime && state.lastEventTime) {
-    let diffMs = state.lastEventTime - state.sessionStartTime;
-    let avgSec = Math.round(diffMs / 1000 / state.sessionEventCount);
+    const diffMs = state.lastEventTime - state.sessionStartTime;
+    const avgSec = Math.round(diffMs / 1000 / state.sessionEventCount);
     avgStr = `${avgSec}s`;
   }
   let lastUpdateStr = "∞";
   if (state.lastUpdateDurationMs !== null) {
     lastUpdateStr = `${Math.round(state.lastUpdateDurationMs / 1000)}s`;
   }
-  let dbCount = "Loading...";
-  if (state.conn) {
-    try {
-      const countRes = await state.conn.query("SELECT COUNT(*) as c FROM trends");
-      let firstRow = countRes.toArray()[0];
-      if (firstRow && firstRow.toJSON) firstRow = firstRow.toJSON();
-      if (firstRow) {
-        if (firstRow.c !== undefined) dbCount = Number(firstRow.c);else if (firstRow.count !== undefined) dbCount = Number(firstRow.count);else dbCount = Number(Object.values(firstRow)[0]);
-      }
-      // Sync cache with real DB count
-      state.eventCount = dbCount;
-      browser.storage.local.set({
-        eventCount: state.eventCount
-      });
-    } catch (e) {
-      dbCount = "Error";
-    }
-  } else {
-    dbCount = "Initializing...";
-  }
+
+  const dbCount = state.conn || state.eventCount > 0 ? state.eventCount : "Initializing...";
+
   let titleStr = `Bluesky Trend Gatherer (${state.isActive ? 'On' : 'Off'})\n`;
   titleStr += `Session Events: ${state.sessionEventCount}\n`;
   titleStr += `Total DB Rows: ${dbCount}\n`;
@@ -110,12 +110,12 @@ export async function updateIcon() {
 export async function incrementAndSaveCount() {
   state.eventCount++;
   state.sessionEventCount++;
-  let now = Date.now();
+  const now = Date.now();
   if (!state.firstEventTime) state.firstEventTime = now;
   if (state.lastEventTime) {
     state.lastUpdateDurationMs = now - state.lastEventTime;
   } else {
-    let diff = now - state.sessionStartTime;
+    const diff = now - state.sessionStartTime;
     if (Math.round(diff / 1000) > 0) {
       state.lastUpdateDurationMs = diff;
     }
@@ -146,8 +146,8 @@ export async function getBestBskyTab() {
 export async function triggerFlutter() {
   if (!state.isActive || !state.activeBskyTabId) return;
   try {
-    let timeSinceLastUpdate = state.lastEventTime ? Date.now() - state.lastEventTime : Infinity;
-    let timeSinceLastMigration = state.lastMigrationTime ? Date.now() - state.lastMigrationTime : Infinity;
+    const timeSinceLastUpdate = state.lastEventTime ? Date.now() - state.lastEventTime : Infinity;
+    const timeSinceLastMigration = state.lastMigrationTime ? Date.now() - state.lastMigrationTime : Infinity;
     let skipReason = null;
     let skipAgeMs = 0;
     if (timeSinceLastUpdate <= 15000) {
@@ -186,6 +186,10 @@ export async function triggerFlutter() {
 
 export async function stopMonitor() {
   browser.alarms.clear("flutterAlarm");
+  if (state.initialFetchTimeoutId) {
+    clearTimeout(state.initialFetchTimeoutId);
+    state.initialFetchTimeoutId = null;
+  }
   if (state.activeBskyTabId !== null) {
     state.activeBskyTabId = null;
     console.log(`[${new Date().toISOString()}] [Monitor] Stopped.`);
@@ -205,8 +209,16 @@ export async function autoDisable() {
 }
 
 export async function startMonitor() {
-  await stopMonitor();
-  await initDatabase();
+  browser.alarms.clear("flutterAlarm");
+  if (state.initialFetchTimeoutId) {
+    clearTimeout(state.initialFetchTimeoutId);
+    state.initialFetchTimeoutId = null;
+  }
+  state.activeBskyTabId = null;
+  if (!state.conn) {
+    await initDatabase();
+  }
+  await updateIcon(true);
   if (navigator.storage && navigator.storage.estimate) {
     try {
       const est = await navigator.storage.estimate();
@@ -222,9 +234,28 @@ export async function startMonitor() {
   }
   const bestTab = await getBestBskyTab();
   if (bestTab) {
+    const latestDbMs = await getLatestCaptureEpochMs();
+    const ageSinceLastDbEntry = latestDbMs ? Date.now() - latestDbMs : Infinity;
+    const countBeforeFlutter = state.sessionEventCount;
+
     state.activeBskyTabId = bestTab.id;
     console.log(`[${new Date().toISOString()}] [Monitor] Targeted tab ${state.activeBskyTabId}`);
-    triggerFlutter();
+    await triggerFlutter();
+
+    // If it has been > 15s since the last logged DB entry and the Bluesky tab was recently loaded
+    // (so React Query's staleTime suppresses refetching on FLUTTER), fetch the tab's current trends immediately.
+    if (ageSinceLastDbEntry > 15000 && state.isActive && state.activeBskyTabId === bestTab.id) {
+      const targetTabId = bestTab.id;
+      state.initialFetchTimeoutId = setTimeout(() => {
+        state.initialFetchTimeoutId = null;
+        if (state.isActive && state.activeBskyTabId === targetTabId && state.sessionEventCount === countBeforeFlutter) {
+          console.log(`[${new Date().toISOString()}] [Monitor] Capturing currently displayed trends from tab ${targetTabId}.`);
+          browser.tabs.sendMessage(targetTabId, {
+            command: "FETCH_CURRENT_TRENDS"
+          }).catch(() => {});
+        }
+      }, INITIAL_CAPTURE_FALLBACK_MS);
+    }
   } else {
     autoDisable();
   }

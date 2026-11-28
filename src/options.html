@@ -42,12 +42,16 @@
       transition: all 0.2s;
       font-family: inherit;
     }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
     .danger { 
       background-color: transparent; 
       color: #dc3545; 
       border: 1px solid #dc3545; 
     }
-    .danger:hover {
+    .danger:hover:not(:disabled) {
       background-color: #dc3545;
       color: white;
     }
@@ -56,9 +60,15 @@
       color: white; 
       border: 1px solid #1185fe; 
     }
-    .primary:hover {
+    .primary:hover:not(:disabled) {
       background-color: #0d6efd;
       border-color: #0d6efd;
+    }
+    .status-note {
+      display: inline-block;
+      margin-top: 8px;
+      font-size: 13px;
+      font-weight: 600;
     }
   </style>
 </head>
@@ -83,10 +93,16 @@
   </div>
 
   <h2>Database Management</h2>
+  <div id="db-status-msg" class="status-note" style="margin-bottom: 12px;"></div>
   
   <div class="settings-group">
-    <p>Export your archived timeline shifts into a compressed Apache Parquet file for deep analysis in Jupyter Notebooks or Pandas.</p>
+    <p>Export your archived timeline shifts into a ZSTD-compressed Apache Parquet file for deep analysis in Jupyter Notebooks or Pandas.</p>
     <button id="btn-export" class="primary">Export to Parquet</button>
+  </div>
+
+  <div class="settings-group">
+    <p>Repack fragmented OPFS database blocks into contiguous columnar row groups to physically reclaim disk space and accelerate queries without losing any rows.</p>
+    <button id="btn-compact" class="primary">Compact Database</button>
   </div>
 
   <div class="settings-group">

@@ -21,6 +21,7 @@
     "downloads",
     "alarms",
     "*://*.bsky.network/*",
+    "*://*.bsky.app/*",
     "*://bsky.app/*"
   ],
   "browser_action": {
