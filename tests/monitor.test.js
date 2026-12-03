@@ -1,7 +1,9 @@
 import {
   formatBadgeCount,
+  isPanelOpen,
   createIconImageData,
   updateIcon,
+  clearUnreadBadge,
   incrementAndSaveCount,
   getBestBskyTab,
   triggerFlutter,
@@ -18,7 +20,9 @@ import { getDatabaseSizeStr, getLatestCaptureEpochMs, terminateDatabase, initDat
 jest.mock('../src/background/state.js', () => ({
   state: {
     isActive: false,
+    isPanelOpen: false,
     sessionEventCount: 0,
+    unreadEventCount: 0,
     eventCount: 0,
     sessionStartTime: 0,
     lastEventTime: 0,
@@ -79,7 +83,9 @@ describe('monitor.js', () => {
 
     Object.assign(state, {
       isActive: false,
+      isPanelOpen: false,
       sessionEventCount: 0,
+      unreadEventCount: 0,
       eventCount: 0,
       sessionStartTime: 0,
       lastEventTime: 0,
@@ -110,9 +116,11 @@ describe('monitor.js', () => {
   });
 
   describe('formatBadgeCount', () => {
-    it('formats counts compactly as 0..999, 1k..99k, and 99k+ without decimal clipping', () => {
-      expect(formatBadgeCount(0)).toBe('0');
-      expect(formatBadgeCount(null)).toBe('0');
+    it('clears badge at 0 and formats unread counts compactly as 1..999, 1k..99k, and 99k+', () => {
+      expect(formatBadgeCount(0)).toBe('');
+      expect(formatBadgeCount(null)).toBe('');
+      expect(formatBadgeCount(-1)).toBe('');
+      expect(formatBadgeCount(67)).toBe('67');
       expect(formatBadgeCount(999)).toBe('999');
       expect(formatBadgeCount(1000)).toBe('1k');
       expect(formatBadgeCount(1245)).toBe('1k');
@@ -142,15 +150,42 @@ describe('monitor.js', () => {
       }));
     });
 
-    it('handles active state < 1000 and >= 1000 using 1k..99k format', async () => {
+    it('displays unread count when > 0 and clears badge via clearUnreadBadge while preserving sessionEventCount', async () => {
       state.isActive = true;
       state.sessionEventCount = 500;
+      state.unreadEventCount = 67;
       await updateIcon();
-      expect(browser.browserAction.setBadgeText).toHaveBeenCalledWith({ text: "500" });
+      expect(browser.browserAction.setBadgeText).toHaveBeenCalledWith({ text: "67" });
+      expect(browser.browserAction.setBadgeBackgroundColor).toHaveBeenCalledWith({ color: "#28a745" });
 
-      state.sessionEventCount = 1250;
+      state.unreadEventCount = 1250;
       await updateIcon();
       expect(browser.browserAction.setBadgeText).toHaveBeenCalledWith({ text: "1k" });
+
+      await clearUnreadBadge();
+      expect(state.unreadEventCount).toBe(0);
+      expect(state.sessionEventCount).toBe(500);
+      expect(browser.browserAction.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+
+      // Suppresses badge if panel is currently open
+      state.unreadEventCount = 12;
+      state.isPanelOpen = true;
+      await updateIcon();
+      expect(state.unreadEventCount).toBe(0);
+      expect(browser.browserAction.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+    });
+
+    it('detects open popup via state.isPanelOpen or browser.extension.getViews fallback', () => {
+      expect(isPanelOpen()).toBe(false);
+      browser.extension = { getViews: jest.fn().mockReturnValue([{}]) };
+      expect(isPanelOpen()).toBe(true);
+      expect(browser.extension.getViews).toHaveBeenCalledWith({ type: "popup" });
+
+      browser.extension = { getViews: jest.fn(() => { throw new Error("unsupported"); }) };
+      expect(isPanelOpen()).toBe(false);
+
+      state.isPanelOpen = true;
+      expect(isPanelOpen()).toBe(true);
     });
 
     it('throttles getDatabaseSizeStr polling unless forced or stale', async () => {
@@ -204,6 +239,15 @@ describe('monitor.js', () => {
       state.lastEventTime = now - 3000;
       await incrementAndSaveCount();
       expect(state.lastUpdateDurationMs).toBeGreaterThanOrEqual(3000);
+      expect(state.unreadEventCount).toBe(3);
+
+      // Events arriving while panel is open increment session/DB counts but keep unread badge empty
+      state.isPanelOpen = true;
+      browser.browserAction.setBadgeText.mockClear();
+      await incrementAndSaveCount();
+      expect(state.sessionEventCount).toBe(4);
+      expect(state.unreadEventCount).toBe(0);
+      expect(browser.browserAction.setBadgeText).toHaveBeenCalledWith({ text: "" });
     });
   });
 

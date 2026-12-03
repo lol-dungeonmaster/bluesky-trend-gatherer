@@ -52,6 +52,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         });
     }
 
+    if (browser.runtime && typeof browser.runtime.connect === "function") {
+        window.__panelPort = browser.runtime.connect({ name: "popup-panel" });
+    }
+    Promise.resolve(browser.runtime.sendMessage({ command: "PANEL_OPENED" })).catch(() => {});
     const response = await browser.runtime.sendMessage({ command: "GET_STATE" });
     if (response) {
         toggle.checked = response.isActive;

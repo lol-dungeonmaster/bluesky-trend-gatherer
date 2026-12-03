@@ -262,13 +262,22 @@ export async function wipeDatabaseFiles(baseName = 'bluesky_trends.db', wipeAllO
   }
 }
 
+export function isFatalDatabaseError(err) {
+  const msg = String((err && err.message) || err || "");
+  return (
+    msg.includes("database has been invalidated") ||
+    msg.includes("FATAL Error") ||
+    msg.includes("Failed to create checkpoint")
+  );
+}
+
 export async function terminateDatabase() {
   if (state.conn) {
     if (state.uncheckpointedCount > 0) {
       try {
         await state.conn.query("CHECKPOINT");
-        state.uncheckpointedCount = 0;
       } catch (e) {}
+      state.uncheckpointedCount = 0;
     }
     try {
       await state.conn.close();
@@ -300,6 +309,15 @@ export async function terminateDatabase() {
     state.db = null;
   }
   console.log(`[${new Date().toISOString()}] [Monitor] DuckDB terminated. Memory released.`);
+}
+
+export async function recoverDatabase(skipLongevity = true) {
+  if (state.isInitializing) return false;
+  console.warn(`[${new Date().toISOString()}] [Monitor] Recovering invalidated DuckDB instance...`);
+  state.uncheckpointedCount = 0;
+  await terminateDatabase();
+  await initDatabase(skipLongevity);
+  return Boolean(state.conn);
 }
 
 export async function initDatabase(skipLongevity = false, dbPath = 'opfs://bluesky_trends.db') {
@@ -351,7 +369,9 @@ export async function initDatabase(skipLongevity = false, dbPath = 'opfs://blues
         localConn = await localDb.connect();
         await localConn.query("SET max_expression_depth TO 10000");
         try {
-          await localConn.query("SET memory_limit = '512MB'");
+          await localConn.query("SET memory_limit = '2048MB'");
+          await localConn.query("SET max_vacuum_tasks = 0");
+          await localConn.query("SET storage_compatibility_version = 'v1.2.0'");
           await localConn.query("SET preserve_insertion_order = false");
           await localConn.query("SET threads = 1");
         } catch (pragmaErr) {}

@@ -8,9 +8,24 @@ const DB_SIZE_POLL_INTERVAL_MS = 30000;
 
 export function formatBadgeCount(count) {
   const n = Number(count) || 0;
+  if (n <= 0) return "";
   if (n < 1000) return n.toString();
   if (n < 100000) return `${Math.floor(n / 1000)}k`;
   return '99k+';
+}
+
+export function isPanelOpen() {
+  if (state.isPanelOpen) return true;
+  try {
+    if (
+      typeof browser !== "undefined" &&
+      browser.extension &&
+      typeof browser.extension.getViews === "function"
+    ) {
+      return browser.extension.getViews({ type: "popup" }).length > 0;
+    }
+  } catch (e) {}
+  return false;
 }
 
 export function createIconImageData(isOn) {
@@ -52,22 +67,20 @@ export function createIconImageData(isOn) {
 }
 
 export async function updateIcon(forceSizeRefresh = false) {
-  if (state.isActive) {
-    browser.browserAction.setIcon({
-      imageData: createIconImageData(true)
-    });
-    browser.browserAction.setBadgeText({
-      text: formatBadgeCount(state.sessionEventCount)
-    });
+  if (isPanelOpen()) {
+    state.unreadEventCount = 0;
+  }
+  const unread = Number(state.unreadEventCount) || 0;
+  const badgeText = formatBadgeCount(unread);
+  browser.browserAction.setIcon({
+    imageData: createIconImageData(Boolean(state.isActive))
+  });
+  browser.browserAction.setBadgeText({
+    text: badgeText
+  });
+  if (badgeText) {
     browser.browserAction.setBadgeBackgroundColor({
       color: "#28a745"
-    });
-  } else {
-    browser.browserAction.setIcon({
-      imageData: createIconImageData(false)
-    });
-    browser.browserAction.setBadgeText({
-      text: ""
     });
   }
 
@@ -97,6 +110,7 @@ export async function updateIcon(forceSizeRefresh = false) {
   const dbCount = state.conn || state.eventCount > 0 ? state.eventCount : "Initializing...";
 
   let titleStr = `Bluesky Trend Gatherer (${state.isActive ? 'On' : 'Off'})\n`;
+  titleStr += `Unread Events: ${unread}\n`;
   titleStr += `Session Events: ${state.sessionEventCount}\n`;
   titleStr += `Total DB Rows: ${dbCount}\n`;
   titleStr += `Database Size: ${state.cachedDbSize}\n`;
@@ -107,9 +121,19 @@ export async function updateIcon(forceSizeRefresh = false) {
   });
 }
 
+export async function clearUnreadBadge() {
+  state.unreadEventCount = 0;
+  await updateIcon();
+}
+
 export async function incrementAndSaveCount() {
   state.eventCount++;
   state.sessionEventCount++;
+  if (isPanelOpen()) {
+    state.unreadEventCount = 0;
+  } else {
+    state.unreadEventCount = (state.unreadEventCount || 0) + 1;
+  }
   const now = Date.now();
   if (!state.firstEventTime) state.firstEventTime = now;
   if (state.lastEventTime) {

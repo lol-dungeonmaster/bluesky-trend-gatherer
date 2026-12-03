@@ -14,6 +14,7 @@ beforeEach(() => {
             }
         },
         runtime: {
+            connect: jest.fn().mockReturnValue({ name: "popup-panel" }),
             sendMessage: jest.fn().mockImplementation(async (msg) => {
                 if (msg.command === "GET_STATE") return { isActive: true, hasCheckedAuth: true };
                 if (msg.command === "GET_TREND_MOMENT") return { total: 0, moment: null };
@@ -146,6 +147,8 @@ describe("Popup index", () => {
         const scrollTopBtn = document.getElementById("scrollTopBtn");
         const toggle = document.getElementById("monitorToggle");
         
+        expect(global.browser.runtime.connect).toHaveBeenCalledWith({ name: "popup-panel" });
+        expect(global.browser.runtime.sendMessage).toHaveBeenCalledWith({ command: "PANEL_OPENED" });
         expect(toggle.checked).toBe(true);
         toggle.click();
         

@@ -12,6 +12,8 @@ import {
   rebuildLongevityState,
   getDatabaseSizeStr,
   wipeDatabaseFiles,
+  isFatalDatabaseError,
+  recoverDatabase,
   terminateDatabase,
   initDatabase
 } from './db.js';
@@ -19,6 +21,7 @@ import { bootstrapAppPassword } from './auth.js';
 import { analyzeTopActorThread } from './analysis.js';
 import {
   updateIcon,
+  clearUnreadBadge,
   incrementAndSaveCount,
   getBestBskyTab,
   triggerFlutter,
@@ -222,7 +225,8 @@ async function importFromParquetBytes(parquetBuffer, skipDedup = false, progress
   const { tableFromIPC } = require('apache-arrow');
 
   try {
-    await state.conn.query("SET memory_limit = '1536MB'");
+    await state.conn.query("SET memory_limit = '2048MB'");
+    await state.conn.query("SET max_vacuum_tasks = 0");
     await state.conn.query("SET preserve_insertion_order = false");
   } catch (pragmaErr) {}
 
@@ -530,9 +534,16 @@ browser.webRequest.onBeforeRequest.addListener(details => {
       }
 
       if (state.conn) {
-        await state.conn.query(
-          `INSERT INTO trends (captured_at, raw_json, viewer_did, is_flutter, gap_ms, payload_hash) VALUES (CURRENT_TIMESTAMP, ${sqlString(dbRow.raw_json)}, ${sqlString(dbRow.viewer_did)}, ${dbRow.is_flutter ? "TRUE" : "FALSE"}, ${dbRow.gap_ms}, ${sqlString(dbRow.payload_hash)})`
-        );
+        const insertSql = `INSERT INTO trends (captured_at, raw_json, viewer_did, is_flutter, gap_ms, payload_hash) VALUES (CURRENT_TIMESTAMP, ${sqlString(dbRow.raw_json)}, ${sqlString(dbRow.viewer_did)}, ${dbRow.is_flutter ? "TRUE" : "FALSE"}, ${dbRow.gap_ms}, ${sqlString(dbRow.payload_hash)})`;
+        try {
+          await state.conn.query(insertSql);
+        } catch (insertErr) {
+          if (isFatalDatabaseError(insertErr) && !state.isBusy && (await recoverDatabase(true))) {
+            await state.conn.query(insertSql);
+          } else {
+            throw insertErr;
+          }
+        }
 
         await persistLongevityBatch(changedLongevityEntries, state.conn);
 
@@ -540,8 +551,16 @@ browser.webRequest.onBeforeRequest.addListener(details => {
         state.capturesSinceRecycle = (state.capturesSinceRecycle || 0) + 1;
 
         if (state.uncheckpointedCount >= CHECKPOINT_INTERVAL) {
-          await state.conn.query("CHECKPOINT");
-          state.uncheckpointedCount = 0;
+          try {
+            await state.conn.query("CHECKPOINT");
+            state.uncheckpointedCount = 0;
+          } catch (ckptErr) {
+            if (isFatalDatabaseError(ckptErr) && !state.isBusy) {
+              await recoverDatabase(true);
+            } else {
+              throw ckptErr;
+            }
+          }
         }
 
         browser.runtime.sendMessage({
@@ -576,6 +595,22 @@ browser.webRequest.onBeforeRequest.addListener(details => {
 }, {
   urls: ["*://*.bsky.network/xrpc/*", "*://*.bsky.app/xrpc/*"]
 }, ["blocking"]);
+
+const activePanelPorts = new Set();
+if (browser.runtime && browser.runtime.onConnect) {
+  browser.runtime.onConnect.addListener(port => {
+    if (!port || port.name !== "popup-panel") return;
+    activePanelPorts.add(port);
+    state.isPanelOpen = true;
+    clearUnreadBadge();
+    if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
+      port.onDisconnect.addListener(() => {
+        activePanelPorts.delete(port);
+        state.isPanelOpen = activePanelPorts.size > 0;
+      });
+    }
+  });
+}
 
 browser.runtime.onMessage.addListener(async message => {
   if (message.command === "AUTH_CREDENTIALS_UPDATED") {
@@ -625,6 +660,12 @@ browser.runtime.onMessage.addListener(async message => {
       success: true
     });
   }
+  if (message.command === "PANEL_OPENED") {
+    await clearUnreadBadge();
+    return {
+      success: true
+    };
+  }
   if (message.command === "GET_STATE") {
     return Promise.resolve({
       isActive: state.isActive
@@ -657,9 +698,19 @@ browser.runtime.onMessage.addListener(async message => {
     return Promise.resolve(true);
   }
 
-  if (!state.conn && ["GET_TREND_MOMENT", "EXPORT", "CLEAR", "IMPORT", "COMPACT"].includes(message.command)) {
+  if (["GET_TREND_MOMENT", "EXPORT", "CLEAR", "IMPORT", "COMPACT"].includes(message.command)) {
     const skipLongevityOnOpen = ["EXPORT", "CLEAR", "COMPACT"].includes(message.command);
-    await initDatabase(skipLongevityOnOpen);
+    if (!state.conn) {
+      await initDatabase(skipLongevityOnOpen);
+    } else if (["EXPORT", "IMPORT", "COMPACT"].includes(message.command) && !state.isBusy) {
+      try {
+        await state.conn.query("SELECT 1");
+      } catch (probeErr) {
+        if (isFatalDatabaseError(probeErr)) {
+          await recoverDatabase(skipLongevityOnOpen);
+        }
+      }
+    }
   }
 
   if (message.command === "GET_AUTH_STATUS") {
@@ -676,7 +727,7 @@ browser.runtime.onMessage.addListener(async message => {
         error: "DB not initialized"
       });
     }
-    try {
+    const queryTrendMoment = async () => {
       let offset = Number(message.offset) || 0;
       if (message.target_ts) {
         const safeTs = String(message.target_ts).replace(/'/g, "''");
@@ -686,10 +737,10 @@ browser.runtime.onMessage.addListener(async message => {
 
       const { totalCount, minRowId, maxRowId } = await getTableBounds(state.conn);
       if (totalCount === 0) {
-        return Promise.resolve({
+        return {
           total: 0,
           moment: null
-        });
+        };
       }
       if (offset >= totalCount) offset = Math.max(0, totalCount - 1);
 
@@ -704,7 +755,7 @@ browser.runtime.onMessage.addListener(async message => {
         const ridRes = await state.conn.query(`SELECT rowid AS rid FROM trends ORDER BY rowid DESC LIMIT 100 OFFSET ${offset}`);
         const ridRows = ridRes.toArray().map(r => (r && r.toJSON ? r.toJSON() : r));
         if (ridRows.length === 0) {
-          return Promise.resolve({ total: totalCount, moment: null });
+          return { total: totalCount, moment: null };
         }
         const hiRid = Number(ridRows[0].rid);
         const loRid = Number(ridRows[ridRows.length - 1].rid);
@@ -719,12 +770,12 @@ browser.runtime.onMessage.addListener(async message => {
 
       const historyRows = momentResult.toArray().map(r => (r && r.toJSON ? r.toJSON() : r));
       if (historyRows.length === 0) {
-        return Promise.resolve({
+        return {
           total: totalCount,
           moment: null
-        });
+        };
       }
-      return Promise.resolve({
+      return {
         total: totalCount,
         offset: offset,
         moment: {
@@ -735,12 +786,26 @@ browser.runtime.onMessage.addListener(async message => {
           ts: r.captured_at_str,
           raw: typeof r.raw_json === 'string' ? r.raw_json : JSON.stringify(r.raw_json)
         }))
-      });
+      };
+    };
+
+    try {
+      return await queryTrendMoment();
     } catch (e) {
+      if (isFatalDatabaseError(e) && !state.isBusy && (await recoverDatabase(false))) {
+        try {
+          return await queryTrendMoment();
+        } catch (retryErr) {
+          console.error("GET_TREND_MOMENT Error:", retryErr);
+          return {
+            error: retryErr.toString()
+          };
+        }
+      }
       console.error("GET_TREND_MOMENT Error:", e);
-      return Promise.resolve({
+      return {
         error: e.toString()
-      });
+      };
     }
   } else if (message.command === "IMPORT") {
     if (!state.conn) throw new Error("DB not initialized");
@@ -896,6 +961,7 @@ browser.runtime.onMessage.addListener(async message => {
       await wipeDatabaseFiles('bluesky_trends.db', true);
       await initDatabase(true);
       state.eventCount = 0;
+      state.unreadEventCount = 0;
       state.uncheckpointedCount = 0;
       state.longevityState = {};
       state.previousTopics = new Set();

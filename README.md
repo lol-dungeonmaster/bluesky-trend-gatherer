@@ -25,16 +25,16 @@ Currently, the extension serves as a robust foundational archiver. It passively 
 ├── manifest.json         <-- Core extension config & permissions
 ├── package-lock.json     <-- Dependency tree lockfile
 ├── package.json          <-- Node dependencies & build scripts
-├── src/                  <-- Core extension logic
-│   ├── background.src.js <-- Main DuckDB worker & network listener
+├── src/                  <-- Core extension logic (modular ES architecture)
+│   ├── background/       <-- Background worker modules (index, db, monitor, auth, analysis, state)
+│   ├── popup/            <-- Dashboard UI modules (index, components, state, utils)
 │   ├── background.html   <-- Sandbox wrapper for background script
-│   ├── popup.js          <-- UI rendering logic & DOM manipulation
 │   ├── popup.html        <-- Primary dashboard UI structure
-│   ├── options.js        <-- Parquet database export logic
-│   ├── options.html      <-- Export settings UI page
-│   ├── content.js        <-- Active tab state monitoring
+│   ├── options.js        <-- Auth, Parquet export/import, and OPFS compaction UI logic
+│   ├── options.html      <-- Settings & database management UI page
+│   ├── content.js        <-- Active tab fluttering & immediate trend capture
 │   ├── math_deltas.js    <-- Trend delta & rank mathematics
-│   └── schemas.js        <-- Zod validation & DuckDB tables
+│   └── schemas.js        <-- Zod validation & DuckDB row schemas
 ├── assets/               <-- Visuals and Icons
 │   ├── icon-on.svg       <-- Active state extension icon
 │   └── icon-off.svg      <-- Inactive state extension icon
@@ -43,7 +43,10 @@ Currently, the extension serves as a robust foundational archiver. It passively 
 │   ├── duckdb-browser.mjs<-- DuckDB JS binding wrapper
 │   └── duckdb-browser-eh.worker.js <-- DuckDB web worker
 ├── dist/                 <-- Esbuild compilation targets
-│   └── background.bundle.js <-- Compiled & CSP-scrubbed worker
+│   ├── background.bundle.js <-- Compiled & CSP-scrubbed background worker
+│   ├── popup.bundle.js      <-- Compiled dashboard UI bundle
+│   ├── browser-polyfill.min.js <-- Mozilla WebExtension polyfill
+│   └── parquet_wasm_bg.wasm <-- ZSTD Parquet WebAssembly codec
 ├── scripts/              <-- Maintenance utilities
 │   ├── build.js          <-- Esbuild compilation script
 │   ├── zod-config.js     <-- JIT suppression config for Zod
@@ -56,10 +59,11 @@ Currently, the extension serves as a robust foundational archiver. It passively 
 ## Features
 
 - **Passive Background Archival:** Seamlessly intercepts Bluesky API traffic (`getTrends`) to capture timeline shifts without making any external network requests or interrupting your browsing experience.
-- **Privacy-First DuckDB OPFS:** Avoids third-party analytics entirely. All data is processed and stored locally on your machine using an embedded DuckDB WebAssembly engine running on the Origin Private File System (OPFS).
+- **Privacy-First DuckDB OPFS:** Avoids third-party analytics entirely. All data is processed and stored locally on your machine using an embedded DuckDB WebAssembly engine running on the Origin Private File System (OPFS), hardened with `O(1)` incremental WAL checkpoints and automatic worker recovery.
+- **Unread Session Toolbar Badge:** Displays a compact count (`1`..`999`, `1k`..`99k`, `99k+`) of newly captured trend snapshots since you last opened the panel, automatically clearing when the panel opens and staying suppressed while the panel remains open.
 - **Trend Longevity & Rank Deltas:** Dynamically tracks how long each topic survives in the Top 20 (e.g. `34m in pos`). Computes live statistical diffs to show exactly how many ranks a topic has jumped (`▲3`), how many new posts it gained (`+4.2k`), or if it's completely `New`.
 - **Live Actor Cohort Diffing:** Explore key drivers of a trend with a themed popover displaying the "Top Actors". The extension actively tracks cohort shifts: if an actor newly joins the Top 5, they receive a glowing green ring; if they drop out, they are banished to a red-tinted lower row.
-- **Data Portability & Import Idempotency:** Instantly export your collected timeline as a compressed `.parquet` file, ready for Jupyter or Pandas. You can also **import** `.parquet` backups directly back into the extension—fortified by rigorous Zod schema validation and idempotent duplicate protection.
+- **Streaming ZSTD Parquet I/O & OPFS Compaction:** Stream your collected timeline to a ZSTD-compressed `.parquet` archive in bounded memory, restore `.parquet` backups idempotently with Zod schema validation, or run one-click **Compact Database** to deduplicate timestamps and reclaim fragmented OPFS disk blocks.
 - **Cross-Browser MV2 Support:** Built natively for Firefox and its Gecko forks (Waterfox, LibreWolf, Zen), but fully bundled with Mozilla's WebExtension Polyfill to allow seamless installation on privacy-focused Chromium forks that continue to maintain Manifest V2 support (Brave, Vivaldi, Thorium).
 
 ---
@@ -111,8 +115,8 @@ If you'd like to fork the repository to build your own analytics features, the s
    ```bash
    npm install
    ```
-3. Make your modifications to the core logic in `background.src.js` or the UI in `popup.html`. *(Do not edit `background.bundle.js` directly, as it is auto-generated).*
-4. Re-bundle the background script by running:
+3. Make your modifications to the modular source files in `src/background/` or `src/popup/`. *(Do not edit `dist/*.bundle.js` directly, as they are auto-generated).*
+4. Re-bundle the background and popup scripts by running:
    ```bash
    npm run build
    ```
@@ -139,6 +143,9 @@ Click the **Export to Parquet** button to instantly download your entire local d
 ### Importing
 If you've switched browsers or accidentally had your Temporary extension data wiped, you can easily restore your timeline. Click the **Import from Parquet** button and select a previously exported file. 
 *(The import process is fully idempotent and validated—it will automatically ignore duplicate timestamps and skip corrupted rows, safely merging the backup into your active database).*
+
+### Compacting
+Click **Compact Database** in the Options page to verify your dataset in memory via ZSTD Parquet, collapse any duplicate timestamps, and rewrite a clean DuckDB `v1.2.0` compressed OPFS database file to reclaim fragmented disk blocks.
 
 ## License
 This project is licensed under the MIT License. See the `LICENSE` file for details.

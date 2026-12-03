@@ -8,6 +8,8 @@ import {
   rebuildLongevityState,
   getDatabaseSizeStr,
   wipeDatabaseFiles,
+  isFatalDatabaseError,
+  recoverDatabase,
   terminateDatabase,
   initDatabase,
   LONGEVITY_SCAN_BATCH_SIZE
@@ -74,6 +76,7 @@ describe('db.js', () => {
     global.Worker = jest.fn();
 
     jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
     jest.spyOn(console, 'error').mockImplementation(() => {});
   });
 
@@ -403,6 +406,43 @@ describe('db.js', () => {
 
       expect(state.conn).toBeNull();
       expect(state.db).toBeNull();
+      expect(state.uncheckpointedCount).toBe(0);
+    });
+  });
+
+  describe('isFatalDatabaseError & recoverDatabase', () => {
+    it('detects fatal/invalidated DuckDB errors across Error objects, strings, and nullish values', () => {
+      expect(isFatalDatabaseError(new Error('FATAL Error: Failed: database has been invalidated'))).toBe(true);
+      expect(isFatalDatabaseError('Failed to create checkpoint because of error')).toBe(true);
+      expect(isFatalDatabaseError(new Error('Syntax error'))).toBe(false);
+      expect(isFatalDatabaseError(null)).toBe(false);
+    });
+
+    it('bails if already initializing and restarts DuckDB cleanly when invalidated', async () => {
+      state.isInitializing = true;
+      expect(await recoverDatabase(true)).toBe(false);
+
+      state.isInitializing = false;
+      state.uncheckpointedCount = 12;
+      const mockRecoveredConn = {
+        query: jest.fn().mockResolvedValue({ toArray: () => [] }),
+        close: jest.fn()
+      };
+      duckdb.AsyncDuckDB.mockImplementation(() => ({
+        instantiate: jest.fn(),
+        open: jest.fn(),
+        connect: jest.fn().mockResolvedValue(mockRecoveredConn),
+        terminate: jest.fn(),
+        reset: jest.fn(),
+        flushFiles: jest.fn(),
+        dropFiles: jest.fn(),
+        registerFileHandle: jest.fn().mockResolvedValue()
+      }));
+
+      expect(await recoverDatabase()).toBe(true);
+      expect(state.uncheckpointedCount).toBe(0);
+      expect(state.conn).toBe(mockRecoveredConn);
+      duckdb.selectBundle.mockClear();
     });
   });
 
@@ -465,7 +505,9 @@ describe('db.js', () => {
       expect(mockDbInstance.registerFileHandle).toHaveBeenCalledWith('opfs://bluesky_trends.db', { kind: 'file' }, 3, true);
       expect(mockDbInstance.registerFileHandle).toHaveBeenCalledWith('opfs://bluesky_trends.db.wal', { kind: 'file' }, 3, true);
       expect(mockDbInstance.open).toHaveBeenCalledWith({ path: 'opfs://bluesky_trends.db', accessMode: 3 });
-      expect(mockConn.query).toHaveBeenCalledWith("SET memory_limit = '512MB'");
+      expect(mockConn.query).toHaveBeenCalledWith("SET memory_limit = '2048MB'");
+      expect(mockConn.query).toHaveBeenCalledWith("SET max_vacuum_tasks = 0");
+      expect(mockConn.query).toHaveBeenCalledWith("SET storage_compatibility_version = 'v1.2.0'");
       expect(mockConn.query).toHaveBeenCalledWith("SET preserve_insertion_order = false");
       expect(mockConn.query).toHaveBeenCalledWith("DROP INDEX IF EXISTS idx_captured_at");
       expect(state.isInitializing).toBe(false);

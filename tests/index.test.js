@@ -52,6 +52,7 @@ global.browser = {
     filterResponseData: jest.fn()
   },
   runtime: {
+    onConnect: { addListener: jest.fn(cb => (listeners.onConnect = cb)) },
     onMessage: { addListener: jest.fn(cb => (listeners.onMessage = cb)) },
     sendMessage: jest.fn().mockResolvedValue(),
     getURL: jest.fn(path => `moz-extension://id/${path}`),
@@ -86,9 +87,11 @@ import * as apacheArrow from 'apache-arrow';
 jest.mock('../src/background/state.js', () => ({
   state: {
     isActive: false,
+    isPanelOpen: false,
     isInitializing: false,
     isBusy: false,
     sessionEventCount: 0,
+    unreadEventCount: 0,
     uncheckpointedCount: 0,
     capturesSinceRecycle: 0,
     conn: null,
@@ -126,6 +129,15 @@ jest.mock('../src/background/db.js', () => ({
   getDatabaseSizeStr: jest.fn().mockResolvedValue("18.4 MB"),
   wipeDatabaseFiles: jest.fn().mockResolvedValue(),
   replaceMainDatabaseFromStaging: jest.fn().mockResolvedValue(true),
+  isFatalDatabaseError: jest.fn(err => {
+    const msg = String((err && err.message) || err || "");
+    return (
+      msg.includes("database has been invalidated") ||
+      msg.includes("FATAL Error") ||
+      msg.includes("Failed to create checkpoint")
+    );
+  }),
+  recoverDatabase: jest.fn().mockResolvedValue(false),
   terminateDatabase: jest.fn().mockResolvedValue(),
   initDatabase: jest.fn().mockResolvedValue()
 }));
@@ -141,6 +153,7 @@ jest.mock('../src/background/analysis.js', () => ({
 
 jest.mock('../src/background/monitor.js', () => ({
   updateIcon: jest.fn().mockResolvedValue(),
+  clearUnreadBadge: jest.fn().mockResolvedValue(),
   incrementAndSaveCount: jest.fn(),
   getBestBskyTab: jest.fn().mockResolvedValue(null),
   triggerFlutter: jest.fn(),
@@ -379,6 +392,59 @@ describe('index.js full coverage', () => {
     listeners.onBeforeRequest({ url: "https://bsky.network/xrpc/app.bsky.unspecced.getTrends", requestId: "req_nonarr" });
     mockFilter.ondata({ data: Buffer.from(JSON.stringify({ other: true })) });
     await mockFilter.onstop();
+
+    // Fatal invalidation during INSERT self-heals and retries once
+    const healedConn = { query: jest.fn().mockResolvedValue() };
+    state.conn = {
+      query: jest.fn().mockRejectedValueOnce(new Error("FATAL Error: Failed: database has been invalidated"))
+    };
+    state.lastPayloadHash = null;
+    state.lastEventTime = 0;
+    db.recoverDatabase.mockImplementationOnce(async () => {
+      state.conn = healedConn;
+      return true;
+    });
+    listeners.onBeforeRequest({ url: "https://bsky.network/xrpc/app.bsky.unspecced.getTrends", requestId: "req_heal_ins" });
+    mockFilter.ondata({ data: Buffer.from(JSON.stringify([{ topic: "t5", link: "/e" }])) });
+    await mockFilter.onstop();
+    expect(db.recoverDatabase).toHaveBeenCalledWith(true);
+    expect(healedConn.query).toHaveBeenCalledWith(expect.stringContaining("INSERT INTO trends"));
+
+    // Non-fatal INSERT error rethrows cleanly without recovery
+    state.conn = { query: jest.fn().mockRejectedValueOnce(new Error("syntax err")) };
+    state.lastPayloadHash = null;
+    state.lastEventTime = 0;
+    listeners.onBeforeRequest({ url: "https://bsky.network/xrpc/app.bsky.unspecced.getTrends", requestId: "req_nonfatal_ins" });
+    mockFilter.ondata({ data: Buffer.from(JSON.stringify([{ topic: "t6", link: "/f" }])) });
+    await mockFilter.onstop();
+
+    // Fatal CHECKPOINT OOM self-heals after WAL commit without dropping capture
+    state.conn = {
+      query: jest.fn()
+        .mockResolvedValueOnce() // INSERT
+        .mockRejectedValueOnce(new Error("FATAL Error: Failed to create checkpoint"))
+    };
+    state.uncheckpointedCount = indexExports.CHECKPOINT_INTERVAL - 1;
+    state.lastPayloadHash = null;
+    state.lastEventTime = 0;
+    db.recoverDatabase.mockResolvedValueOnce(true);
+    listeners.onBeforeRequest({ url: "https://bsky.network/xrpc/app.bsky.unspecced.getTrends", requestId: "req_heal_ckpt" });
+    mockFilter.ondata({ data: Buffer.from(JSON.stringify([{ topic: "t7", link: "/g" }])) });
+    await mockFilter.onstop();
+    expect(db.recoverDatabase).toHaveBeenCalledWith(true);
+
+    // Non-fatal CHECKPOINT error rethrows cleanly
+    state.conn = {
+      query: jest.fn()
+        .mockResolvedValueOnce() // INSERT
+        .mockRejectedValueOnce(new Error("transient io err"))
+    };
+    state.uncheckpointedCount = indexExports.CHECKPOINT_INTERVAL - 1;
+    state.lastPayloadHash = null;
+    state.lastEventTime = 0;
+    listeners.onBeforeRequest({ url: "https://bsky.network/xrpc/app.bsky.unspecced.getTrends", requestId: "req_err_ckpt" });
+    mockFilter.ondata({ data: Buffer.from(JSON.stringify([{ topic: "t8", link: "/h" }])) });
+    await mockFilter.onstop();
   });
 
   it('handles UI & state messages (AUTH, ANALYZE, OPTIONS, STATE, NAVIGATE)', async () => {
@@ -405,6 +471,20 @@ describe('index.js full coverage', () => {
     global.browser.tabs.query.mockRejectedValueOnce(new Error("err"));
     await listeners.onMessage({ command: "OPEN_OPTIONS_PAGE" });
 
+    let disconnectCb = null;
+    listeners.onConnect({ name: "other-port" });
+    expect(state.isPanelOpen).toBe(false);
+    listeners.onConnect({
+      name: "popup-panel",
+      onDisconnect: { addListener: cb => { disconnectCb = cb; } }
+    });
+    expect(state.isPanelOpen).toBe(true);
+    expect(monitor.clearUnreadBadge).toHaveBeenCalledTimes(1);
+    disconnectCb();
+    expect(state.isPanelOpen).toBe(false);
+
+    expect(await listeners.onMessage({ command: "PANEL_OPENED" })).toEqual({ success: true });
+    expect(monitor.clearUnreadBadge).toHaveBeenCalledTimes(2);
     await listeners.onMessage({ command: "GET_STATE" });
     await listeners.onMessage({ command: "SET_STATE", isActive: true });
     await listeners.onMessage({ command: "SET_STATE", isActive: false });
@@ -463,6 +543,23 @@ describe('index.js full coverage', () => {
     db.getTableBounds.mockRejectedValueOnce(new Error("bounds error"));
     res = await listeners.onMessage({ command: "GET_TREND_MOMENT" });
     expect(res.error).toContain("bounds error");
+
+    // Auto-heals invalidated DB on GET_TREND_MOMENT and retries cleanly
+    db.getTableBounds
+      .mockRejectedValueOnce(new Error("FATAL Error: Failed: database has been invalidated"))
+      .mockResolvedValueOnce({ totalCount: 0, minRowId: null, maxRowId: null });
+    db.recoverDatabase.mockResolvedValueOnce(true);
+    res = await listeners.onMessage({ command: "GET_TREND_MOMENT" });
+    expect(db.recoverDatabase).toHaveBeenCalledWith(false);
+    expect(res.total).toBe(0);
+
+    // Returns error if retry after recovery also throws
+    db.getTableBounds
+      .mockRejectedValueOnce(new Error("FATAL Error: Failed: database has been invalidated"))
+      .mockRejectedValueOnce(new Error("retry bounds error"));
+    db.recoverDatabase.mockResolvedValueOnce(true);
+    res = await listeners.onMessage({ command: "GET_TREND_MOMENT" });
+    expect(res.error).toContain("retry bounds error");
   });
 
   it('handles processing EXPORT across rowid bounds, fallback offset, 0-row DB, and errors', async () => {
@@ -474,6 +571,7 @@ describe('index.js full coverage', () => {
 
     db.getTableBounds.mockResolvedValueOnce({ totalCount: 3, minRowId: 0, maxRowId: 600 });
     state.conn.query
+      .mockResolvedValueOnce({}) // SELECT 1 probe
       .mockResolvedValueOnce({}) // CHECKPOINT
       .mockResolvedValueOnce({ toArray: () => [] })
       .mockResolvedValueOnce({
@@ -496,33 +594,49 @@ describe('index.js full coverage', () => {
     const origTableFromArrays = apacheArrow.tableFromArrays;
     apacheArrow.tableFromArrays = undefined;
     db.getTableBounds.mockResolvedValueOnce({ totalCount: 1, minRowId: null, maxRowId: null });
-    state.conn.query.mockResolvedValueOnce({
-      toArray: () => [{ captured_at: 12345, raw_json: "[]" }]
-    });
+    state.conn.query
+      .mockResolvedValueOnce({}) // SELECT 1 probe
+      .mockResolvedValueOnce({
+        toArray: () => [{ captured_at: 12345, raw_json: "[]" }]
+      });
     res = await listeners.onMessage({ command: "EXPORT" });
     expect(res.success).toBe(true);
     apacheArrow.tableFromArrays = origTableFromArrays;
 
+    // SELECT 1 probe recovers invalidated DB before EXPORT
     db.getTableBounds.mockResolvedValueOnce({ totalCount: 0, minRowId: null, maxRowId: null });
+    state.conn.query.mockRejectedValueOnce(new Error("FATAL Error: database has been invalidated"));
+    db.recoverDatabase.mockResolvedValueOnce(true);
     res = await listeners.onMessage({ command: "EXPORT" });
+    expect(db.recoverDatabase).toHaveBeenCalledWith(true);
     expect(res.success).toBe(true);
     expect(res.rows).toBe(0);
 
     const origTransform = parquetWasm.transformParquetStream;
     parquetWasm.transformParquetStream = undefined;
     db.getTableBounds.mockResolvedValueOnce({ totalCount: 1, minRowId: 0, maxRowId: 0 });
-    state.conn.query.mockResolvedValueOnce({
-      toArray: () => [{ toJSON: () => ({ captured_at: 1000, raw_json: "[]" }) }]
-    });
+    state.conn.query
+      .mockResolvedValueOnce({}) // SELECT 1 probe
+      .mockResolvedValueOnce({
+        toArray: () => [{ toJSON: () => ({ captured_at: 1000, raw_json: "[]" }) }]
+      });
     res = await listeners.onMessage({ command: "EXPORT" });
     expect(res.success).toBe(true);
     parquetWasm.transformParquetStream = origTransform;
 
     db.getTableBounds.mockResolvedValueOnce({ totalCount: 1, minRowId: 0, maxRowId: 0 });
-    state.conn.query.mockRejectedValueOnce("stream query failed");
+    state.conn.query
+      .mockResolvedValueOnce({}) // SELECT 1 non-fatal probe ok
+      .mockRejectedValueOnce("stream query failed");
     res = await listeners.onMessage({ command: "EXPORT" });
     expect(res.success).toBe(false);
     expect(res.error).toBe("stream query failed");
+
+    // Non-fatal probe error falls through gracefully
+    db.getTableBounds.mockResolvedValueOnce({ totalCount: 0, minRowId: null, maxRowId: null });
+    state.conn.query.mockRejectedValueOnce(new Error("minor probe warning"));
+    res = await listeners.onMessage({ command: "EXPORT" });
+    expect(res.success).toBe(true);
   });
 
   it('handles chunked IMPORT via heap-allocated SQL across multi-batch reads, deduplication, and corrupt rows', async () => {
@@ -617,6 +731,7 @@ describe('index.js full coverage', () => {
       .mockResolvedValueOnce({ totalCount: 2, minRowId: 0, maxRowId: 1 });
     db.initDatabase.mockImplementation(async () => { state.conn = freshConn; });
     freshConn.query
+      .mockResolvedValueOnce({}) // SELECT 1 probe
       .mockResolvedValueOnce({
         toArray: () => [
           { captured_at: 1000, raw_json: "[]" },
@@ -668,7 +783,9 @@ describe('index.js full coverage', () => {
     db.getTableBounds
       .mockResolvedValueOnce({ totalCount: 1, minRowId: 0, maxRowId: 0 })
       .mockResolvedValueOnce({ totalCount: 1, minRowId: 0, maxRowId: 0 });
-    freshConn.query.mockResolvedValueOnce({ toArray: () => [{ captured_at: 1000, raw_json: "[]" }] });
+    freshConn.query
+      .mockResolvedValueOnce({}) // SELECT 1 probe
+      .mockResolvedValueOnce({ toArray: () => [{ captured_at: 1000, raw_json: "[]" }] });
     apacheArrow.tableFromIPC
       .mockReturnValueOnce({ toArray: () => [{ captured_at: 1000, raw_json: "[]" }] }) // tail verification ok
       .mockReturnValueOnce({ toArray: () => [] }); // 0 inserted != 1 expected
@@ -685,11 +802,13 @@ describe('index.js full coverage', () => {
     expect(res.success).toBe(false);
     expect(res.error).toContain("Compaction safety check aborted");
 
-    // 7. CLEAR physically reclaims OPFS files and handles errors
+    // 7. CLEAR physically reclaims OPFS files, resets unread badge count, and handles errors
     db.initDatabase.mockImplementation(async () => { state.conn = freshConn; });
     state.conn = freshConn;
+    state.unreadEventCount = 67;
     res = await listeners.onMessage({ command: "CLEAR" });
     expect(res.success).toBe(true);
+    expect(state.unreadEventCount).toBe(0);
 
     db.terminateDatabase.mockRejectedValueOnce("clear err");
     res = await listeners.onMessage({ command: "CLEAR" });
