@@ -78,21 +78,19 @@ You don't need any coding experience to install and use this extension! Download
 3. Select the `manifest.json` file from the downloaded folder.
 4. Open a tab to `bsky.app`, click the new extension icon in your toolbar, and toggle it "On" to begin archiving!
 
-> [!WARNING]
-> **Firefox Data Persistence:** When installed as a "Temporary Add-on" via `about:debugging`, Firefox will **permanently delete** your collected OPFS database whenever the browser is restarted. To keep your data between sessions, you must either frequently use the Export button or follow the Permanent Installation instructions below.
+> [!NOTE]
+> **Firefox Temporary Add-on Persistence:** Restarting Firefox or rebooting your OS **does not delete** your collected OPFS database (`bluesky_trends.db`). Only the temporary add-on *registration* unloads when Firefox closes—simply click **Load Temporary Add-on...** and select `manifest.json` again in `about:debugging` to reconnect to your full historical timeline. *(Do **not** click **Remove** on the add-on card unless you have exported a `.parquet` backup first, as explicit uninstallation wipes extension storage.)*
 
 <details>
-<summary><b>Advanced: Permanent Installation</b> (Click to expand)</summary>
+<summary><b>Optional: Auto-Load Across Restarts (Permanent <code>.xpi</code> Installation)</b> (Click to expand)</summary>
 
-To prevent Firefox from wiping your database on restart, you can permanently install the extension via a packaged `.xpi` file.
+If you want the extension to stay on your toolbar automatically across restarts without re-loading `manifest.json` in `about:debugging`, you can install it permanently via a packaged `.xpi` file:
 
 1. Generate the `.xpi` file (see the Development section below on how to run `npm run package`), or use an existing one in the `dist/` folder.
-2. Open Firefox and navigate to `about:config`.
-3. Search for `xpinstall.signatures.required` and double-click it to set it to **`false`**. *(This allows you to install your own unsigned extensions locally).*
-4. Navigate to `about:addons`, click the gear icon ⚙️ in the top right, and select **Install Add-on From File...**
-5. Select the `dist/bluesky-trend-gatherer.xpi` file and add it to Firefox.
-
-Your database will now safely persist across all browser restarts!
+2. **Firefox Developer Edition, Nightly, ESR, and Gecko Forks (LibreWolf, Waterfox, Zen):**
+   - Navigate to `about:config`, search for `xpinstall.signatures.required`, and set it to **`false`**.
+   - Navigate to `about:addons`, click the gear icon ⚙️ in the top right, select **Install Add-on From File...**, and choose `dist/bluesky-trend-gatherer.xpi`.
+3. **Standard Firefox Release:** Standard release builds ignore `xpinstall.signatures.required` for unsigned `.xpi` files; either continue using `about:debugging` (your OPFS data stays intact across restarts) or submit the `.xpi` as **On your own (unlisted)** on the free [Mozilla Add-on Developer Hub](https://addons.mozilla.org/developers/) to obtain a self-signed `.xpi`.
 </details>
 
 ### Chromium Forks (Brave, Vivaldi, Thorium)
@@ -101,7 +99,23 @@ Because Google Chrome and Microsoft Edge forcefully deprecated Manifest V2, this
 2. Toggle on **Developer mode** in the top right corner.
 3. Click the **Load unpacked** button.
 4. Select the extension directory (the folder containing `manifest.json`).
-*(Chromium browsers will automatically persist your OPFS database across browser restarts without any extra configuration).*
+*(Chromium browsers keep both the unpacked extension registration and your OPFS database active across browser restarts and OS reboots.)*
+
+---
+
+## 💾 Data Persistence Across Browser Restarts & Reboots
+
+Because `manifest.json` declares a fixed extension ID (`"bluesky-trend-gatherer@localhost"`), the browser maps the extension to a stable internal storage origin (`moz-extension://<UUID>` on Gecko, `chrome-extension://<ID>` on Chromium) on disk.
+
+| Event / Action | Collected OPFS Database (`bluesky_trends.db` + `.wal`) | Extension Toolbar Registration | Session Counters & Active Monitor Toggle |
+| :--- | :--- | :--- | :--- |
+| **Browser Restart / OS Reboot** *(Firefox `about:debugging` Temporary Add-on)* | **Preserved** on disk (DuckDB replays any uncheckpointed `.wal` rows on next open) | **Unloaded** on quit — re-select `manifest.json` in `about:debugging` to reconnect | Reset (`isActive` starts **Off**; `sessionEventCount` & unread badge reset to `0`) |
+| **Browser Restart / OS Reboot** *(Permanent `.xpi` or Chromium `Load unpacked`)* | **Preserved** on disk | **Auto-loaded** at browser startup | Reset (`isActive` starts **Off**; `sessionEventCount` & unread badge reset to `0`) |
+| **Reloading Extension** *(`Reload` in `about:debugging` / `brave://extensions`)* | **Preserved** on disk | Stays loaded | Reset (`isActive` starts **Off**; `sessionEventCount` & unread badge reset to `0`) |
+| **Clicking `Remove` / Uninstalling Extension** | **Permanently deleted** by browser `onUninstalled` quota cleanup* | Removed | Cleared |
+| **Clicking `Clear Database` (Options) or Clearing Browser Site Data** | **Permanently deleted** | Unchanged | Cumulative & session counters reset to `0` |
+
+*\*Firefox Developer Tip: Setting both `extensions.webextensions.keepStorageOnUninstall` and `extensions.webextensions.keepUuidOnUninstall` to `true` in `about:config` prevents Firefox from wiping OPFS and `storage.local` even if you click **Remove**.*
 
 ---
 
@@ -141,7 +155,7 @@ The extension includes a built-in database manager to easily back up, analyze, a
 Click the **Export to Parquet** button to instantly download your entire local database as a highly compressed `.parquet` file. This format is perfect for loading into Python data science tools like Pandas or Jupyter Notebooks!
 
 ### Importing
-If you've switched browsers or accidentally had your Temporary extension data wiped, you can easily restore your timeline. Click the **Import from Parquet** button and select a previously exported file. 
+If you've switched browsers, reinstalled after clicking **Remove**, or cleared your local database, you can easily restore your timeline. Click the **Import from Parquet** button and select a previously exported file. 
 *(The import process is fully idempotent and validated—it will automatically ignore duplicate timestamps and skip corrupted rows, safely merging the backup into your active database).*
 
 ### Compacting
